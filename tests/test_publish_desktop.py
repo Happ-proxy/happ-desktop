@@ -15,6 +15,9 @@ p = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(p)
 
 
+ZIPS = ['update-Happ.arm64.zip', 'update-Happ.x64.zip']
+
+
 def document():
     return {'filenum': 58, 'linux': {}, 'macos': {}, 'windows': {
         channel: {'version': '4.8.3', 'link': 'old', 'link_silent': 'unchanged',
@@ -25,6 +28,8 @@ def document():
 class Cloud:
     def __init__(self, build=100):
         self.build = build
+        self.version = '4.9.0'
+        self.builds = {}
         self.downloads = []
         self.missing = set()
         self.bad_hash = False
@@ -32,9 +37,9 @@ class Cloud:
     def listing(self, platform):
         names = list(p.PLATFORMS[platform])
         if platform == 'Windows':
-            names += p.ZIPS + [x + '.sha256' for x in p.ZIPS]
-        return {p.source_name(name, '4.9.0', number): '' for name in names
-                for number in (99, self.build)}.keys() - self.missing
+            names += ZIPS + [x + '.sha256' for x in ZIPS]
+        return {p.source_name(name, self.version, number) for name in names
+                for number in (99, self.builds.get(platform, self.build))} - self.missing
 
     def download(self, platform, source, target):
         self.downloads.append(source)
@@ -51,7 +56,7 @@ class FakeGitHub(p.GitHub):
         super().__init__('Happ-proxy/happ-desktop', 'fake')
         self.releases = {'silent_update': {'id': 1, 'tag_name': 'silent_update', 'draft': False}}
         self.documents = {'main': document()}
-        self.prs = []
+        self.latest = None
         self.uploads = []
         self.writes = []
         self.calls = []
@@ -68,8 +73,10 @@ class FakeGitHub(p.GitHub):
             if tag not in self.releases:
                 raise p.ApiError(404, 'Not found')
             return copy.deepcopy(self.releases[tag])
-        if path.startswith('pulls?'):
-            return copy.deepcopy(self.prs)
+        if path == 'releases/latest':
+            if self.latest is None:
+                raise p.ApiError(404, 'No Latest release')
+            return copy.deepcopy(self.releases[self.latest])
         if path.startswith('contents/release?ref='):
             from urllib.parse import unquote
             branch = unquote(path.split('=', 1)[1])
@@ -97,20 +104,9 @@ class FakeGitHub(p.GitHub):
                 raise p.ApiError(500, 'Failed final metadata update')
             release = next(r for r in self.releases.values() if r['id'] == int(path.split('/')[1]))
             release.update(data)
+            if data.get('make_latest') == 'true':
+                self.latest = release['tag_name']
             return copy.deepcopy(release)
-        if path.startswith('git/ref/heads/'):
-            branch = path.removeprefix('git/ref/heads/')
-            if branch not in self.documents:
-                raise p.ApiError(404, 'Not found')
-            return {'object': {'sha': 'main-head'}}
-        if path == 'git/refs':
-            branch = data['ref'].removeprefix('refs/heads/')
-            self.documents[branch] = copy.deepcopy(self.documents['main'])
-            return {}
-        if path == 'pulls' and method == 'POST':
-            pr = {'head': {'ref': data['head']}, 'html_url': 'https://github.com/pr/1'}
-            self.prs.append(pr)
-            return copy.deepcopy(pr)
         raise AssertionError((path, method, data))
 
     def upload(self, tag, path, replace=False):
@@ -135,8 +131,8 @@ class PublisherTests(unittest.TestCase):
         log_patch.start()
         self.addCleanup(log_patch.stop)
 
-    def run_publish(self, stable=False, auto=True):
-        p.publish(self.gh, self.cloud, '4.9.0', stable, auto, 'comming soon', self.directory)
+    def run_publish(self, stable=False, with_silent=True):
+        p.publish(self.gh, self.cloud, '4.9.0', stable, with_silent, 'Coming soon', self.directory)
 
     def test_numeric_selection_and_exact_version(self):
         listings = {x: self.cloud.listing(x) for x in p.PLATFORMS}
@@ -186,47 +182,41 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(sum(tag == 'silent_update' for tag, _ in self.gh.uploads), 1)
 
     def test_no_silent_files_still_publishes_all_installers(self):
-        for auto in (True, False):
-            with self.subTest(auto=auto):
-                self.gh = FakeGitHub()
-                del self.gh.releases['silent_update']
-                self.cloud = Cloud()
-                for name in p.ZIPS:
-                    for suffix in ('', '.sha256'):
-                        self.cloud.missing.add(p.source_name(name + suffix, '4.9.0', 100))
-                self.run_publish(True, auto)
-                branch = 'main' if auto else 'codex/release-4.9.0'
-                result = self.gh.documents[branch]
-                self.assertEqual(result['filenum'], 59)
-                for block in result['windows'].values():
-                    self.assertEqual(block['link_silent'], 'unchanged')
-                    self.assertEqual(block['hash_silent'], 'old')
-                    self.assertEqual(block['version'], '4.9.0')
-                self.assertEqual(len(self.gh.uploads), 9)
-                self.assertTrue(all(tag == '4.9.0' for tag, _ in self.gh.uploads))
+        del self.gh.releases['silent_update']
+        for name in ZIPS:
+            for suffix in ('', '.sha256'):
+                self.cloud.missing.add(p.source_name(name + suffix, '4.9.0', 100))
+        self.run_publish(True)
+        result = self.gh.documents['main']
+        self.assertEqual(result['filenum'], 59)
+        for block in result['windows'].values():
+            self.assertEqual(block['link_silent'], 'unchanged')
+            self.assertEqual(block['hash_silent'], 'old')
+            self.assertEqual(block['version'], '4.9.0')
+        self.assertEqual(len(self.gh.uploads), 9)
 
     def test_optional_updates_do_not_select_installer_build(self):
         listings = {platform: self.cloud.listing(platform) for platform in p.PLATFORMS}
         listings['Windows'].add('update-Happ.x64.v4.9.0(999).zip')
         self.assertEqual(p.choose_builds(listings, '4.9.0')['Windows'], 100)
 
-    def test_prerelease_ignores_auto_setting_and_missing_zips(self):
-        for auto in (True, False):
-            with self.subTest(auto=auto):
+    def test_prerelease_ignores_silent_flag(self):
+        for with_silent in (True, False):
+            with self.subTest(with_silent=with_silent):
                 self.gh = FakeGitHub()
-                self.cloud.missing.add('update-Happ.x64.v4.9.0(100).zip')
-                self.run_publish(False, auto)
+                self.cloud = Cloud()
+                self.run_publish(False, with_silent)
                 self.assertTrue(self.gh.releases['4.9.0']['prerelease'])
-                self.assertEqual(self.gh.releases['4.9.0']['make_latest'], 'false')
+                self.assertIsNone(self.gh.latest)
                 self.assertFalse(self.gh.writes)
-                self.assertFalse(self.gh.prs)
+                self.assertEqual(len(self.cloud.downloads), 9)
                 self.assertTrue(all(tag == '4.9.0' for tag, _ in self.gh.uploads))
+                self.assertFalse(any('silent_update' in path for path, _, _ in self.gh.calls))
 
-    def test_stable_auto_commits_only_main_once(self):
+    def test_stable_commits_only_main_once(self):
         before = copy.deepcopy(self.gh.documents['main'])
         self.run_publish(True)
         self.assertEqual(self.gh.writes, ['main'])
-        self.assertFalse(self.gh.prs)
         result = self.gh.documents['main']
         self.assertEqual(result['filenum'], 59)
         for channel, block in result['windows'].items():
@@ -242,27 +232,108 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(result['linux'], before['linux'])
         self.assertEqual(result['macos'], before['macos'])
         self.assertEqual(set(self.gh.uploads[-2:]), {('silent_update', p.source_name(name, '4.9.0', 100))
-                                                   for name in p.ZIPS})
+                                                   for name in ZIPS})
         self.run_publish(True)
         self.assertEqual(self.gh.writes, ['main'])
 
-    def test_stable_pr_leaves_main_unchanged(self):
-        self.run_publish(True, False)
-        self.assertEqual(self.gh.documents['main']['filenum'], 58)
-        self.assertEqual(self.gh.documents['codex/release-4.9.0']['filenum'], 59)
-        self.assertEqual(len(self.gh.prs), 1)
-        self.run_publish(True, False)
-        self.assertEqual(len(self.gh.prs), 1)
-        self.assertEqual(len(self.gh.writes), 1)
+    def test_completed_4811_recovers_manual_rollback_without_replacing_installers(self):
+        version = '4.8.11'
+        builds = {'Windows': 650, 'macOS': 277, 'Linux': 354}
+        self.cloud.version = version
+        self.cloud.builds = builds
+        original = copy.deepcopy(self.gh.documents['main'])
 
-    def test_open_pr_blocks_auto_and_other_versions(self):
+        def publish():
+            p.publish(self.gh, self.cloud, version, True, True, 'Original', self.directory)
+
+        publish()
+        published = copy.deepcopy(self.gh.documents['main'])
+        release = self.gh.releases[version]
+        self.assertTrue(p.metadata(release['body'], version)['completed'])
+        release['body'] = release['body'].replace('Original', 'Edited\n\nRelease notes')
+        release['prerelease'] = True
+        self.gh.latest = None
+        self.gh.documents['main'] = original
+        self.cloud.downloads.clear()
+        self.gh.uploads.clear()
+        self.gh.writes.clear()
+        publish()
+        self.assertFalse(release['prerelease'])
+        self.assertEqual(self.gh.latest, version)
+        self.assertEqual(self.gh.documents['main'], published)
+        self.assertEqual(self.gh.writes, ['main'])
+        self.assertEqual(p.metadata(release['body'], version)['builds'], builds)
+        self.assertTrue(release['body'].startswith('Edited\n\nRelease notes'))
+        self.assertFalse(self.gh.uploads)
+        self.assertFalse(self.cloud.downloads)
+        self.gh.calls.clear()
+        publish()
+        self.assertTrue(all(method == 'GET' for _, method, _ in self.gh.calls))
+        self.assertEqual(self.gh.writes, ['main'])
+        self.assertFalse(self.gh.uploads)
+
+    def test_latest_can_be_restored_independently_of_config(self):
         self.run_publish(True, False)
-        for auto, branch in ((True, 'codex/release-4.9.0'), (False, 'codex/release-4.8.0')):
-            self.gh.prs[0]['head']['ref'] = branch
-            count = len(self.gh.uploads)
-            with self.assertRaisesRegex(p.PublishError, 'First resolve'):
-                self.run_publish(True, auto)
-            self.assertEqual(len(self.gh.uploads), count)
+        self.gh.latest = 'another'
+        self.gh.releases['another'] = {'id': 42}
+        self.gh.calls.clear()
+        with patch.object(self.cloud, 'listing', side_effect=AssertionError):
+            self.run_publish(True, False)
+        self.assertEqual(self.gh.latest, '4.9.0')
+        self.assertEqual(self.gh.writes, ['main'])
+        self.assertEqual([method for _, method, _ in self.gh.calls if method != 'GET'], ['PATCH'])
+
+    def test_enable_silent_after_completed_release(self):
+        self.run_publish(True, False)
+        self.assertEqual(self.gh.latest, '4.9.0')
+        self.assertEqual(len(self.gh.uploads), 9)
+        self.assertFalse(any('silent_update' in path for path, _, _ in self.gh.calls))
+        self.assertFalse(any('update-Happ' in source for source in self.cloud.downloads))
+        for block in self.gh.documents['main']['windows'].values():
+            self.assertEqual(block['version'], '4.9.0')
+            self.assertEqual(block['hash_silent'], 'old')
+            self.assertEqual(block['link_silent'], 'unchanged')
+        self.gh.uploads.clear()
+        self.run_publish(True, True)
+        self.assertEqual(self.gh.writes, ['main', 'main'])
+        self.assertEqual(self.gh.documents['main']['filenum'], 60)
+        self.assertEqual(set(self.gh.uploads), {
+            ('silent_update', 'update-Happ.x64.v4.9.0(100).zip'),
+            ('silent_update', 'update-Happ.arm64.v4.9.0(100).zip')})
+        after = copy.deepcopy(self.gh.documents['main'])
+        self.run_publish(True, False)
+        self.assertEqual(self.gh.documents['main'], after)
+        self.assertEqual(len(self.gh.writes), 2)
+
+    def test_repair_missing_silent_asset_without_commit(self):
+        self.run_publish(True)
+        name = 'update-Happ.x64.v4.9.0(100).zip'
+        self.gh.asset_names[1].remove(name)
+        self.gh.uploads.clear()
+        self.run_publish(True)
+        self.assertEqual(self.gh.uploads, [('silent_update', name)])
+        self.assertEqual(self.gh.writes, ['main'])
+
+    def test_completed_release_verifies_published_zip_before_repair(self):
+        self.run_publish(True)
+        self.gh.documents['main'] = document()
+        self.gh.asset_digests[(1, 'update-Happ.x64.v4.9.0(100).zip')] = 'sha256:' + '0' * 64
+        self.gh.calls.clear()
+        with self.assertRaisesRegex(p.PublishError, 'different contents'):
+            self.run_publish(True)
+        self.assertTrue(all(method == 'GET' for _, method, _ in self.gh.calls))
+
+    def test_release_notes_and_manual_edits_are_preserved(self):
+        notes = r'- Один\n- Два\n\nПуть C:\tmp | текст' + '\r\n\r\nКонец'
+        p.publish(self.gh, self.cloud, '4.9.0', False, True, notes, self.directory)
+        release = self.gh.releases['4.9.0']
+        expected = '- Один\n- Два\n\nПуть C:\\tmp | текст\r\n\r\nКонец'
+        self.assertEqual(release['body'].split('\n\n<!--')[0], expected)
+        release['body'] = 'Manual edits\n' + release['body'] + '\nFooter'
+        before = p.MARKER.sub('', release['body'])
+        self.run_publish(True)
+        self.assertEqual(p.MARKER.sub('', release['body']), before)
+        self.assertEqual(len(p.MARKER.findall(release['body'])), 1)
 
     def test_promotion_preserves_installers_and_uses_original_build(self):
         self.run_publish()
@@ -277,13 +348,16 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(all('(100)' in name for name in self.cloud.downloads))
         self.assertFalse(self.gh.releases['4.9.0']['prerelease'])
 
-    def test_missing_metadata_fails_without_mutation(self):
+    def test_missing_or_duplicate_metadata_fails_without_mutation(self):
         self.run_publish()
-        self.gh.releases['4.9.0']['body'] = 'Manually removed metadata'
-        count = len(self.gh.uploads)
-        with self.assertRaisesRegex(p.PublishError, 'metadata'):
-            self.run_publish(True)
-        self.assertEqual(len(self.gh.uploads), count)
+        release = self.gh.releases['4.9.0']
+        self.gh.calls.clear()
+        for body in ('Removed metadata', release['body'] * 2):
+            release['body'] = body
+            with self.assertRaisesRegex(p.PublishError, 'Restore exactly one'):
+                self.run_publish(True)
+        self.assertTrue(all(method == 'GET' for _, method, _ in self.gh.calls))
+        self.assertEqual(len(self.gh.uploads), 9)
 
     def test_retry_after_partial_draft_upload(self):
         self.gh.fail_upload = 'setup-Happ.x64.exe'
@@ -341,14 +415,6 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.gh.documents['main']['filenum'], 59)
         self.assertEqual(self.gh.writes, ['main'])
 
-    def test_retry_after_pr_creation_does_not_duplicate_pr(self):
-        self.gh.fail_completed = True
-        with self.assertRaises(p.ApiError):
-            self.run_publish(True, False)
-        self.run_publish(True, False)
-        self.assertEqual(len(self.gh.prs), 1)
-        self.assertEqual(self.gh.writes, ['codex/release-4.9.0'])
-
     def test_changed_zip_on_resume_is_rejected(self):
         self.gh.fail_upload = 'update-Happ.x64.v4.9.0(100).zip'
         with self.assertRaises(p.PublishError):
@@ -381,7 +447,6 @@ class PublisherTests(unittest.TestCase):
         self.gh.api = protected
         with self.assertRaisesRegex(p.ApiError, 'Protected branch'):
             self.run_publish(True)
-        self.assertFalse(self.gh.prs)
         self.assertEqual(self.gh.documents['main']['filenum'], 58)
 
     def test_sha256_formats(self):
@@ -398,27 +463,96 @@ class PublisherTests(unittest.TestCase):
             p.publish(self.gh, self.cloud, '4.9.0;command', True, True, '', self.directory)
         self.assertFalse(self.gh.calls)
 
-    def test_webdav_namespaces_encoded_paths_and_origin_filter(self):
-        cloud = p.Nextcloud('user name', 'secret')
-        base = '/remote.php/dav/files/user%20name/Desktop/Happ/Desktop-Windows/'
-        entries = []
-        for href in (base + 'setup-Happ.x64.v4.9.0%28100%29.exe',
-                     'https://attacker.invalid' + base + 'bad.exe',
-                     base + '../other.exe'):
-            entries.append(f'<d:response><d:href>{href}</d:href><d:propstat>'
-                           '<d:prop><d:resourcetype/></d:prop>'
-                           '<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>')
-        xml = '<d:multistatus xmlns:d="DAV:">' + ''.join(entries) + '</d:multistatus>'
-        with patch.object(cloud, 'request', return_value=io.BytesIO(xml.encode())) as request:
-            files = cloud.listing('Windows')
-        self.assertEqual(set(files), {'setup-Happ.x64.v4.9.0(100).exe'})
-        request.assert_called_once_with(cloud.base + 'Desktop-Windows/', 'PROPFIND')
-
-    def test_nextcloud_listing_failure_prevents_publication(self):
-        with patch.object(self.cloud, 'listing', side_effect=p.PublishError('Cannot list Nextcloud')):
-            with self.assertRaisesRegex(p.PublishError, 'Cannot list Nextcloud'):
+    def test_listing_failure_prevents_publication(self):
+        with patch.object(self.cloud, 'listing', side_effect=p.PublishError('Cannot list SFTPGo')):
+            with self.assertRaisesRegex(p.PublishError, 'Cannot list SFTPGo'):
                 self.run_publish(True)
         self.assertFalse(any(method != 'GET' for _, method, _ in self.gh.calls))
+
+
+class SFTPGoTests(unittest.TestCase):
+    def setUp(self):
+        self.cloud = p.SFTPGo('юзер', 'secret')
+        self.base = 'https://files.2kk.uk/api/v2/user/'
+
+    @staticmethod
+    def file_response(payload, length):
+        response = io.BytesIO(payload)
+        response.headers = {'Content-Length': str(length)}
+        return response
+
+    def test_token_listings_and_binary_download(self):
+        name = 'Happ.macOS.universal.v4.8.11(277).dmg'
+        entries = [{'name': name, 'size': 3, 'mode': 420}, {'name': 'folder', 'mode': 1 << 31},
+                   {'name': 'symlink', 'mode': 1 << 27}, {'name': '../other'}, {'name': 'a/b'}]
+        responses = [io.BytesIO(b'{"access_token":"jwt"}'), io.BytesIO(b'[]'), io.BytesIO(b'[]'),
+                     io.BytesIO(json.dumps(entries).encode()), self.file_response(b'\x01\x00\xff', 3)]
+        with patch.object(self.cloud.opener, 'open', side_effect=responses) as get:
+            self.cloud.listing('Windows')
+            self.cloud.listing('Linux')
+            self.assertEqual(self.cloud.listing('macOS'), {name})
+            with tempfile.TemporaryDirectory() as temp:
+                target = Path(temp) / 'mac.dmg'
+                self.cloud.download('macOS', name, target)
+                self.assertEqual(target.read_bytes(), b'\x01\x00\xff')
+        requests = [call.args[0] for call in get.call_args_list]
+        self.assertTrue(all(request.get_method() == 'GET' for request in requests))
+        self.assertEqual([request.full_url for request in requests], [
+            self.base + 'token',
+            self.base + 'dirs?path=%2FDesktop%2FHAPP%2FWindows',
+            self.base + 'dirs?path=%2FDesktop%2FHAPP%2FLinux',
+            self.base + 'dirs?path=%2FDesktop%2FHAPP%2FMacOS',
+            self.base + 'files?path=%2FDesktop%2FHAPP%2FMacOS%2FHapp.macOS.universal.v4.8.11%28277%29.dmg'])
+        self.assertEqual(requests[0].get_header('Authorization'),
+                         'Basic ' + base64.b64encode('юзер:secret'.encode()).decode())
+        self.assertTrue(all(req.get_header('Authorization') == 'Bearer jwt' for req in requests[1:]))
+
+    def test_short_download_is_retried_and_never_accepted(self):
+        self.cloud.token = 'jwt'
+        with tempfile.TemporaryDirectory() as temp, patch.object(p.time, 'sleep'):
+            target = Path(temp) / 'installer'
+            replies = [self.file_response(b'partial', 20), self.file_response(b'good', 4)]
+            with patch.object(self.cloud.opener, 'open', side_effect=replies):
+                self.cloud.download('Windows', 'installer.exe', target)
+            self.assertEqual(target.read_bytes(), b'good')
+            replies = [self.file_response(b'partial', 20) for _ in range(3)]
+            with patch.object(self.cloud.opener, 'open', side_effect=replies):
+                with self.assertRaisesRegex(p.PublishError, 'Cannot download installer.exe'):
+                    self.cloud.download('Windows', 'installer.exe', target)
+
+    def test_expired_token_refreshes_only_once(self):
+        for status in (200, 401):
+            with self.subTest(status=status):
+                self.cloud.token = 'old'
+                responses = [p.HTTPError(self.base, 401, 'expired', {}, None),
+                             io.BytesIO(b'{"access_token":"new"}'),
+                             io.BytesIO(b'[]') if status == 200 else p.HTTPError(self.base, 401, 'failed', {}, None)]
+                with patch.object(self.cloud.opener, 'open', side_effect=responses) as get:
+                    if status == 200:
+                        self.assertEqual(self.cloud.listing('Linux'), set())
+                    else:
+                        with self.assertRaisesRegex(p.PublishError, '401'):
+                            self.cloud.listing('Linux')
+                self.assertEqual(get.call_count, 3)
+                self.assertEqual(get.call_args_list[0].args[0].get_header('Authorization'), 'Bearer old')
+                self.assertEqual(get.call_args_list[2].args[0].get_header('Authorization'), 'Bearer new')
+
+    def test_auth_failure_does_not_expose_secrets(self):
+        for reply in (io.BytesIO(b'{"access_token":"  "}'), io.BytesIO(b'not JSON'),
+                      p.HTTPError(self.base, 401, 'secret', {}, None)):
+            with patch.object(self.cloud.opener, 'open', side_effect=[reply]):
+                with self.assertRaises(p.PublishError) as raised:
+                    self.cloud.listing('Windows')
+                self.assertNotIn('secret', str(raised.exception))
+                self.assertNotIn(self.cloud.basic, str(raised.exception))
+
+    def test_missing_credentials_and_malformed_listing(self):
+        with self.assertRaisesRegex(p.PublishError, 'UPLOAD_USERNAME and UPLOAD_PASSWORD'):
+            p.SFTPGo('', '')
+        self.cloud.token = 'jwt'
+        with patch.object(self.cloud.opener, 'open', return_value=io.BytesIO(b'{"error":"failed"}')):
+            with self.assertRaisesRegex(p.PublishError, 'Invalid SFTPGo directory'):
+                self.cloud.listing('Linux')
 
 
 if __name__ == '__main__':

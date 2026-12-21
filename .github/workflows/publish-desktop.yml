@@ -8,21 +8,20 @@ on:
         required: true
         type: string
       Release:
-        description: 'Publish Latest and update Windows automatic updates'
-        default: false
+        description: 'Publish Latest and commit release to main (unchecked: prerelease)'
+        default: true
         type: boolean
-      autoRelease:
-        description: 'Commit release directly to main (otherwise create a PR)'
+      with_silent:
+        description: 'Publish Windows silent update ZIPs (Latest only)'
         default: true
         type: boolean
       description:
-        description: 'Release notes'
-        default: comming soon
+        description: 'Что изменилось (пример: - Исправление\n- Улучшение, абзац: \n\n)'
+        default: Coming soon
         type: string
 
 permissions:
   contents: write
-  pull-requests: write
 
 concurrency:
   group: desktop-release-publisher
@@ -42,10 +41,10 @@ jobs:
       - name: Download and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          NEXTCLOUD_USERNAME: ${{ secrets.NEXTCLOUD_USERNAME }}
-          NEXTCLOUD_PASSWORD: ${{ secrets.NEXTCLOUD_PASSWORD }}
+          UPLOAD_USERNAME: ${{ secrets.UPLOAD_USERNAME }}
+          UPLOAD_PASSWORD: ${{ secrets.UPLOAD_PASSWORD }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_RELEASE: ${{ inputs.Release }}
-          INPUT_AUTO_RELEASE: ${{ inputs.autoRelease }}
+          INPUT_WITH_SILENT: ${{ inputs.with_silent }}
           INPUT_DESCRIPTION: ${{ inputs.description }}
         run: python scripts/publish_desktop.py

@@ -1,8 +1,9 @@
-"""Publish Nextcloud builds. Requires Python 3.12 and GitHub CLI; no pip packages."""
+"""Publish SFTPGo builds. Requires Python 3.12 and GitHub CLI; no pip packages."""
 
 import base64
 import copy
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -12,9 +13,8 @@ import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, unquote, urljoin, urlsplit
+from urllib.parse import quote
 from urllib.request import Request, build_opener, HTTPRedirectHandler
-import xml.etree.ElementTree as ET
 
 
 PLATFORMS = {
@@ -23,7 +23,6 @@ PLATFORMS = {
               for ext in ('deb', 'pkg.tar.zst', 'rpm')],
     'macOS': ['Happ.macOS.universal.dmg'],
 }
-ZIPS = [f'update-Happ.{arch}.zip' for arch in ('arm64', 'x64')]
 MARKER = re.compile(r'<!-- happ-desktop-publisher: (.*?) -->', re.DOTALL)
 
 
@@ -69,28 +68,15 @@ def choose_builds(listings, version):
     return builds
 
 
-def required_files(listings, version, builds, stable, installers=True):
-    result = []
+def installer_files(listings, version, builds):
+    files = []
     for platform, names in PLATFORMS.items():
-        required = list(names) if installers else []
-        if stable and platform == 'Windows':
-            for zip_name in ZIPS:
-                zip_source = source_name(zip_name, version, builds[platform])
-                checksum_name = zip_name + '.sha256'
-                checksum_source = source_name(checksum_name, version, builds[platform])
-                if zip_source in listings[platform] and checksum_source in listings[platform]:
-                    required.extend((zip_name, checksum_name))
-                else:
-                    missing = [name for name in (zip_source, checksum_source)
-                               if name not in listings[platform]]
-                    log(f'Skipping silent update {zip_name}: missing {", ".join(missing)}. '
-                        'Existing link_silent and hash_silent will be preserved.')
-        for name in required:
+        for name in names:
             source = source_name(name, version, builds[platform])
             if source not in listings[platform]:
                 raise PublishError(f'Incomplete {platform} build {builds[platform]}: missing {source}')
-            result.append((platform, source, name))
-    return result
+            files.append((platform, source, name))
+    return files
 
 
 def verify_zip(path, checksum):
@@ -131,85 +117,121 @@ def updated_document(original, repo, version, hashes, silent_links):
 def metadata(body, version):
     matches = MARKER.findall(body or '')
     if len(matches) != 1:
-        raise PublishError('Existing release has no unique publisher metadata; refusing to guess its builds')
+        raise PublishError(
+            f'Found {len(matches)} publisher metadata markers for {version}. Restore exactly one '
+            'happ-desktop-publisher HTML comment in the release description with schema 1, '
+            'the version and original Windows, Linux and macOS build numbers from the Actions log.')
     try:
         data = json.loads(matches[0])
         if (data['version'] != version or data['schema'] != 1
-                or set(data['builds']) != set(PLATFORMS)
+                or not isinstance(data['builds'], dict) or set(data['builds']) != set(PLATFORMS)
                 or any(type(n) is not int or n < 0 for n in data['builds'].values())):
             raise ValueError('Invalid metadata')
+        hashes = data.get('hashes', {})
+        if not isinstance(hashes, dict) or any(
+                arch not in ('arm64', 'x64') or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                for arch, digest in hashes.items()):
+            raise ValueError('Invalid hashes')
         return data
     except (ValueError, KeyError, TypeError) as error:
         raise PublishError('Invalid publisher metadata in release description') from error
 
 
 def body_with_metadata(body, data):
-    clean = MARKER.sub('', body or '').rstrip()
-    return clean + '\n\n<!-- happ-desktop-publisher: ' + json.dumps(data, sort_keys=True) + ' -->'
+    marker = '<!-- happ-desktop-publisher: ' + json.dumps(data, sort_keys=True) + ' -->'
+    if MARKER.search(body):
+        return MARKER.sub(lambda _: marker, body)
+    return body + '\n\n' + marker
 
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Never forward Nextcloud credentials to redirected destinations.
+        # Never forward credentials to redirected destinations.
         return None
 
 
-class Nextcloud:
+class SFTPGo:
+    BASE = 'https://files.2kk.uk/api/v2/user/'
+    DIRECTORIES = {
+        'Windows': '/Desktop/HAPP/Windows',
+        'Linux': '/Desktop/HAPP/Linux',
+        'macOS': '/Desktop/HAPP/MacOS',
+    }
+
     def __init__(self, username, password):
         if not username or not password:
-            raise PublishError('Set NEXTCLOUD_USERNAME and NEXTCLOUD_PASSWORD secrets')
-        self.base = ('https://nextcloud.2kk.uk/remote.php/dav/files/'
-                     + quote(username, safe='') + '/Desktop/Happ/')
-        self.authorization = 'Basic ' + base64.b64encode(
-            f'{username}:{password}'.encode()).decode()
+            raise PublishError('Set UPLOAD_USERNAME and UPLOAD_PASSWORD secrets')
+        self.basic = 'Basic ' + base64.b64encode(f'{username}:{password}'.encode()).decode()
+        self.token = None
         self.opener = build_opener(NoRedirect())
-        self.urls = {}
 
-    def request(self, url, method='GET'):
-        headers = {'Authorization': self.authorization}
-        data = None
-        if method == 'PROPFIND':
-            headers.update({'Depth': '1', 'Content-Type': 'application/xml'})
-            data = b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
-        return self.opener.open(Request(url, data=data, headers=headers, method=method), timeout=120)
+    def authenticate(self):
+        request = Request(self.BASE + 'token', headers={'Authorization': self.basic})
+        try:
+            with self.opener.open(request, timeout=120) as response:
+                data = json.load(response)
+        except HTTPError as error:
+            raise PublishError(f'SFTPGo authentication failed: HTTP {error.code}') from error
+        except (OSError, ValueError) as error:
+            raise PublishError(f'SFTPGo authentication failed: {type(error).__name__}') from error
+        token = data.get('access_token') if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token.strip() or any(c.isspace() for c in token):
+            raise PublishError('SFTPGo returned an invalid access token')
+        self.token = token
+
+    def request(self, resource, path):
+        url = self.BASE + resource + '?path=' + quote(path, safe='')
+        if not self.token:
+            self.authenticate()
+        for attempt in range(2):
+            request = Request(url, headers={'Authorization': 'Bearer ' + self.token})
+            try:
+                return self.opener.open(request, timeout=120)
+            except HTTPError as error:
+                if error.code == 401 and attempt == 0:
+                    error.close()
+                    self.authenticate()
+                elif error.code < 500 and error.code != 429:
+                    raise PublishError(f'SFTPGo HTTP {error.code} reading {path}') from error
+                else:
+                    raise
 
     def listing(self, platform):
-        url = self.base + f'Desktop-{platform}/'
+        path = self.DIRECTORIES[platform]
         try:
-            with self.request(url, 'PROPFIND') as response:
-                root = ET.fromstring(response.read())
-        except (HTTPError, URLError, ET.ParseError) as error:
-            raise PublishError(f'Cannot list Nextcloud Desktop-{platform}: {type(error).__name__}') from error
-        files = {}
-        for item in root.findall('{DAV:}response'):
-            href = item.findtext('{DAV:}href')
-            if not href or item.find('.//{DAV:}collection') is not None:
+            with self.request('dirs', path) as response:
+                entries = json.load(response)
+        except (OSError, ValueError) as error:
+            raise PublishError(f'Cannot list SFTPGo {path}: {type(error).__name__}') from error
+        if not isinstance(entries, list):
+            raise PublishError(f'Invalid SFTPGo directory listing for {path}')
+        files = set()
+        for entry in entries:
+            if (not isinstance(entry, dict) or not isinstance(entry.get('name'), str)
+                    or not isinstance(entry.get('mode', 0), int)):
+                raise PublishError(f'Invalid SFTPGo directory entry in {path}')
+            name = entry['name']
+            # Go FileMode uses bit 31 for directories and bit 27 for symlinks.
+            if entry.get('mode', 0) & ((1 << 31) | (1 << 27)):
                 continue
-            statuses = [p.findtext('{DAV:}status', '') for p in item.findall('{DAV:}propstat')]
-            if not any(' 200 ' in status for status in statuses):
-                continue
-            absolute = urljoin(url, href)
-            parsed = urlsplit(absolute)
-            expected = urlsplit(url)
-            decoded = unquote(parsed.path)
-            parent, _, name = decoded.rpartition('/')
-            if (parsed.scheme != expected.scheme or parsed.netloc != expected.netloc
-                    or parent + '/' != unquote(expected.path) or parsed.query or parsed.fragment):
-                continue
-            files[name] = absolute
-        self.urls[platform] = files
+            if name not in ('', '.', '..') and '/' not in name and '\\' not in name:
+                files.add(name)
         return files
 
     def download(self, platform, source, target):
+        path = self.DIRECTORIES[platform] + '/' + source
         for attempt in range(3):
             try:
-                with self.request(self.urls[platform][source]) as response, target.open('wb') as output:
+                with self.request('files', path) as response, target.open('wb') as output:
+                    expected_size = response.headers.get('Content-Length')
                     while chunk := response.read(1024 * 1024):
                         output.write(chunk)
+                    if expected_size is not None and output.tell() != int(expected_size):
+                        raise OSError('Incomplete SFTPGo download')
                 if not target.stat().st_size:
-                    raise PublishError(f'Empty Nextcloud file: {source}')
+                    raise PublishError(f'Empty SFTPGo file: {source}')
                 return
-            except (HTTPError, URLError, TimeoutError, OSError) as error:
+            except (OSError, IncompleteRead) as error:
                 if attempt == 2:
                     raise PublishError(f'Cannot download {source}: {type(error).__name__}') from error
                 time.sleep(2 ** attempt)
@@ -304,140 +326,146 @@ class GitHub:
         return False
 
 
-def publish(github, cloud, version, stable, auto, description, directory):
+def prepare_silent(github, cloud, listing, data, directory):
+    """Check all ZIPs before publishing anything. Return verified hashes, links and new uploads."""
+    version = data['version']
+    build = data['builds']['Windows']
+    previous = data.get('hashes', {})
+    hashes, links, uploads = {}, {}, []
+    assets = None
+    for arch in ('arm64', 'x64'):
+        name = f'update-Happ.{arch}.zip'
+        source = source_name(name, version, build)
+        checksum = source + '.sha256'
+        missing = [file for file in (source, checksum) if file not in listing]
+        if missing:
+            log(f'Skipping silent update {arch}: missing {", ".join(missing)}. '
+                'Existing link_silent and hash_silent will be preserved.')
+            continue
+        if assets is None:
+            silent = github.release('silent_update')
+            if not silent or silent.get('draft') or silent.get('immutable'):
+                raise PublishError('silent_update must exist, be published and allow adding assets')
+            assets = {asset['name']: asset for asset in github.assets(silent)}
+
+        if source in assets and arch in previous:
+            # The original run pinned the verified ZIP hash before uploading it.
+            digest = previous[arch]
+        else:
+            path = directory / name
+            checksum_path = directory / (name + '.sha256')
+            log(f'Downloading {source} and its SHA256 checksum')
+            cloud.download('Windows', source, path)
+            cloud.download('Windows', checksum, checksum_path)
+            digest = verify_zip(path, checksum_path.read_text(encoding='utf-8-sig'))
+            if arch in previous and previous[arch] != digest:
+                raise PublishError('ZIP contents changed since the previous attempt for this build')
+        if source in assets:
+            github.verify_existing_asset('silent_update', assets[source], digest)
+            log(f'Already uploaded and verified: silent_update/{source}')
+        else:
+            uploads.append(path.replace(directory / source))
+        hashes[arch] = digest
+        links[arch] = (f'https://github.com/{github.repo}/releases/download/silent_update/'
+                       + quote(source, safe=''))
+    return hashes, links, uploads
+
+
+def publish(github, cloud, version, stable, with_silent, description, directory):
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise PublishError('Version must contain three numbers, e.g. 4.9.0 (no v prefix)')
     if 'happ-desktop-publisher:' in description:
         raise PublishError('Description contains a reserved publisher marker')
-    branch = 'codex/release-' + version
     existing = github.release(version)
     data = metadata(existing.get('body'), version) if existing else None
-    open_pr = None
-    if stable:
-        for pr in github.pages('pulls?state=open&base=main'):
-            if pr['head']['ref'].startswith('codex/release-'):
-                if pr['head']['ref'] != branch or auto:
-                    raise PublishError(f'First resolve the existing release PR: {pr["html_url"]}')
-                open_pr = pr
-        # Fail before publishing if the target branch/document is absent or invalid.
-        original, _ = github.read_document('main')
-        updated_document(original, github.repo, version, {'x64': '', 'arm64': ''},
-                         {'x64': '', 'arm64': ''})
-    if data and data.get('completed'):
-        log(f'Release {version} has already completed; no changes made.')
-        return
-    if existing and not existing['draft'] and not stable:
+    published = bool(existing and not existing['draft'])
+    if published and not stable:
         log(f'Release {version} already exists; its status and files are unchanged.')
         return
-    if existing and existing.get('immutable') and existing['prerelease'] and stable:
-        raise PublishError('Cannot promote an immutable prerelease')
+    if stable:
+        # Validate main before making changes to GitHub.
+        original, _ = github.read_document('main')
+        updated_document(original, github.repo, version, {}, {})
 
-    listings = {platform: cloud.listing(platform) for platform in PLATFORMS}
-    if data is None:
-        data = {'schema': 1, 'version': version, 'builds': choose_builds(listings, version)}
-    published = bool(existing and not existing['draft'])
-    files = required_files(listings, version, data['builds'], stable, installers=not published)
-    silent = None
-    if stable and any(name in ZIPS for _, _, name in files):
-        silent = github.release('silent_update')
-        if not silent or silent.get('draft') or silent.get('immutable'):
-            raise PublishError('silent_update must exist, be published and allow adding assets')
     expected_assets = {name for names in PLATFORMS.values() for name in names}
+    publish_status = not published
     if published:
-        actual_assets = {asset['name'] for asset in github.assets(existing)}
+        actual_assets = {a['name'] for a in github.assets(existing) if a['state'] == 'uploaded'}
         if not expected_assets <= actual_assets:
             raise PublishError('Published release is missing installers; refusing to replace published files')
+        latest = github.optional('releases/latest')
+        publish_status = existing['prerelease'] or not latest or latest['id'] != existing['id']
+        if publish_status and existing.get('immutable'):
+            raise PublishError('Cannot promote an immutable release')
+
+    # Published installers are pinned by the marker, even if newer builds are now available.
+    listings = {}
+    if not published:
+        listings = {platform: cloud.listing(platform) for platform in PLATFORMS}
+        if data is None:
+            data = {'schema': 1, 'version': version, 'builds': choose_builds(listings, version)}
+        for platform, source, name in installer_files(listings, version, data['builds']):
+            log(f'Downloading {source}')
+            cloud.download(platform, source, directory / name)
     log(f'Selected {version} builds: ' + json.dumps(data['builds'], sort_keys=True))
-    hashes = {}
-    for platform, source, name in files:
-        log(f'Downloading {source}')
-        cloud.download(platform, source, directory / name)
-    if stable:
-        for arch in ('x64', 'arm64'):
-            if not any(name == f'update-Happ.{arch}.zip' for _, _, name in files):
-                continue
-            path = directory / f'update-Happ.{arch}.zip'
-            hashes[arch] = verify_zip(path, Path(str(path) + '.sha256').read_text(encoding='utf-8-sig'))
-        previous_hashes = data.get('hashes', {})
-        if any(arch in previous_hashes and previous_hashes[arch] != value
-               for arch, value in hashes.items()):
-            raise PublishError('ZIP contents changed since the previous attempt for this build')
-        data['hashes'] = {**previous_hashes, **hashes}
-        silent_names = {arch: source_name(f'update-Happ.{arch}.zip', version, data['builds']['Windows'])
-                        for arch in hashes}
-        silent_links = {arch: f'https://github.com/{github.repo}/releases/download/silent_update/'
-                       + quote(name, safe='') for arch, name in silent_names.items()}
-        existing_silent = {asset['name']: asset for asset in github.assets(silent)} if silent else {}
-        for arch, name in silent_names.items():
-            if name in existing_silent:
-                github.verify_existing_asset('silent_update', existing_silent[name], hashes[arch])
+
+    hashes, silent_links, uploads = {}, {}, []
+    if stable and with_silent:
+        windows = cloud.listing('Windows') if published else listings['Windows']
+        hashes, silent_links, uploads = prepare_silent(github, cloud, windows, data, directory)
     log('All required downloads and checks succeeded.')
 
+    # Persist verified hashes before uploading so retries cannot mix different ZIP contents.
+    previous = data.get('hashes', {})
+    changed_hashes = any(previous.get(arch) != digest for arch, digest in hashes.items())
+    if changed_hashes:
+        data['hashes'] = {**previous, **hashes}
+        data.pop('completed', None)
     if not existing:
+        notes = description.replace(r'\n', '\n') or 'Coming soon'
         existing = github.api('releases', 'POST', {
             'tag_name': version, 'target_commitish': 'main', 'name': version,
-            'body': body_with_metadata(description or 'comming soon', data),
+            'body': body_with_metadata(notes, data),
             'draft': True, 'prerelease': not stable,
         })
-    else:
-        # Keep manually edited release notes when resuming or promoting.
+    elif changed_hashes:
         existing = github.api(f'releases/{existing["id"]}', 'PATCH', {
             'body': body_with_metadata(existing.get('body'), data),
         })
     if existing['draft']:
         for name in sorted(expected_assets):
             github.upload(version, directory / name, replace=True)
-    existing = github.api(f'releases/{existing["id"]}', 'PATCH', {
-        'draft': False, 'prerelease': not stable, 'make_latest': 'true' if stable else 'false',
-    })
-    log(f'Published {"Latest Release" if stable else "PreRelease"}: {existing["html_url"]}')
+    if publish_status:
+        existing = github.api(f'releases/{existing["id"]}', 'PATCH', {
+            'draft': False, 'prerelease': not stable, 'make_latest': 'true' if stable else 'false',
+        })
+    log(f'{"Latest Release" if stable else "PreRelease"}: {existing["html_url"]}')
     if not stable:
         return
 
-    for arch, name in silent_names.items():
-        if name in existing_silent:
-            log(f'Already uploaded and verified: silent_update/{name}')
-            continue
-        path = directory / name
-        (directory / f'update-Happ.{arch}.zip').replace(path)
+    for path in uploads:
         github.upload('silent_update', path)
-        log(f'Added silent_update/{name}')
-    if auto:
-        github.write_document('main', version, hashes, silent_links)
-        log('release committed to main (or already up to date).')
-    else:
-        ref = github.optional('git/ref/heads/' + branch)
-        if not ref:
-            head = github.api('git/ref/heads/main')
-            github.api('git/refs', 'POST', {'ref': 'refs/heads/' + branch, 'sha': head['object']['sha']})
-        github.write_document(branch, version, hashes, silent_links)
-        if not open_pr:
-            open_pr = github.api('pulls', 'POST', {
-                'title': f'release: update desktop to {version}', 'head': branch, 'base': 'main',
-                'body': f'Update Windows release metadata to {version}.\n\n'
-                        f'Installers: {existing["html_url"]}\n\n'
-                        'Available silent_update ZIP files were SHA256-verified and added. '
-                        'Silent-update fields change only for architectures with ZIP files. '
-                        'This PR changes only release; filenum increases once.',
-            })
-        log(f'Release metadata PR: {open_pr["html_url"]}')
-    data['completed'] = True
-    data['mode'] = 'auto' if auto else 'pr'
-    github.api(f'releases/{existing["id"]}', 'PATCH', {
-        'body': body_with_metadata(existing.get('body'), data),
-    })
+        log(f'Added silent_update/{path.name}')
+    changed = github.write_document('main', version, hashes, silent_links)
+    log('release committed to main.' if changed else 'release is already up to date.')
+    if not data.get('completed'):
+        data['completed'] = True
+        data.pop('mode', None)
+        github.api(f'releases/{existing["id"]}', 'PATCH', {
+            'body': body_with_metadata(existing.get('body'), data),
+        })
     log('All publication stages completed.')
 
 
 def main():
     try:
         github = GitHub(os.environ['GITHUB_REPOSITORY'], os.environ['GH_TOKEN'])
-        cloud = Nextcloud(os.environ.get('NEXTCLOUD_USERNAME'), os.environ.get('NEXTCLOUD_PASSWORD'))
+        cloud = SFTPGo(os.environ.get('UPLOAD_USERNAME'), os.environ.get('UPLOAD_PASSWORD'))
         with tempfile.TemporaryDirectory(prefix='happ-release-') as temporary:
             publish(github, cloud, os.environ.get('INPUT_VERSION', '').strip(),
-                    os.environ.get('INPUT_RELEASE', 'false') == 'true',
-                    os.environ.get('INPUT_AUTO_RELEASE', 'true') == 'true',
-                    os.environ.get('INPUT_DESCRIPTION', 'comming soon'), Path(temporary))
+                    os.environ.get('INPUT_RELEASE', 'true') == 'true',
+                    os.environ.get('INPUT_WITH_SILENT', 'true') == 'true',
+                    os.environ.get('INPUT_DESCRIPTION', ''), Path(temporary))
     except (PublishError, KeyError, ValueError, URLError, OSError, subprocess.CalledProcessError) as error:
         log(f'Publication failed: {error}')
         return 1
